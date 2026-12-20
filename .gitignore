@@ -1,0 +1,17 @@
+# OS
+.DS_Store
+
+# Binaries and test artifacts
+/mail-poc
+/bin/
+*.exe
+*.test
+*.out
+
+# Local secrets and mailbox state
+.env
+.env.*
+*.state
+
+# Go
+vendor/

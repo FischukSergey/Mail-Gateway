@@ -1,0 +1,87 @@
+version: '3'
+vars:
+  LINT_IMAGE: golangci/golangci-lint:v2.12.2
+  GOFUMPT: mvdan.cc/gofumpt@v0.11.0
+tasks:
+  default:
+    desc: Подготовка и проверка с изменением файлов
+    cmds:
+      - task: tidy
+      - task: fmt
+      - task: lint
+      - task: verify
+  tidy:
+    desc: Синхронизация модуля и подготовка зависимостей
+    cmds:
+      - go mod tidy
+      - go mod download
+  fmt:
+    desc: Форматирование Go
+    cmds:
+      - go run {{.GOFUMPT}} -w .
+  fmt:check:
+    desc: Проверка стиля без записи
+    cmds:
+      - |
+        files="$(go run {{.GOFUMPT}} -l .)" || exit 1
+        if [ -n "$files" ]; then printf '%s\n' "$files"; exit 1; fi
+  lint:
+    desc: Go в Docker с автоматическими исправлениями
+    cmds:
+      - task: lint:go
+  lint:go:
+    internal: true
+    cmds:
+      - task: lint:cmd
+        vars: {MODE: rw, FIX: '--fix'}
+  lint:check:
+    desc: Проверка Go без исправлений
+    cmds:
+      - task: lint:cmd
+        vars: {MODE: ro, FIX: ''}
+  lint:cmd:
+    internal: true
+    preconditions:
+      - sh: test -f go.mod && docker info >/dev/null
+        msg: Проверьте go.mod и доступность Docker
+    cmds:
+      - |
+        modcache="$(go env GOMODCACHE)" || exit 1
+        docker run --rm --user "$(id -u):$(id -g)" \
+          -e HOME=/tmp -e GOCACHE=/tmp/go-build -e GOLANGCI_LINT_CACHE=/tmp/lint-cache \
+          -e GOMODCACHE=/modules -e GOFLAGS=-mod=readonly \
+          -v "$PWD:/app:{{.MODE}}" -w /app -v "$modcache:/modules:ro" \
+          {{.LINT_IMAGE}} golangci-lint run -v {{.FIX}} --timeout=5m ./...
+  vet:
+    desc: Статический анализ Go
+    cmds: ['go vet -mod=readonly ./...']
+  test:
+    desc: Автономные тесты с race detector
+    cmds: ['go test -mod=readonly -race -count=1 ./...']
+  build:
+    desc: Проверка компиляции без выпуска бинарника
+    cmds: ['go build -mod=readonly -o /dev/null ./cmd/mail-poc']
+  verify:
+    desc: Последовательная приёмка без автоисправлений
+    cmds:
+      - task: fmt:check
+      - task: lint:check
+      - task: vet
+      - task: test
+      - task: build
+  probe:
+    desc: Только владелец, проверка профиля
+    cmds: ['go run ./cmd/mail-poc --mode probe --profile "$MAIL_PROFILE"']
+  sample:
+    desc: Только владелец, выборка
+    cmds: ['go run ./cmd/mail-poc --mode sample --profile "$MAIL_PROFILE"']
+  delta:
+    desc: Только владелец, инкремент
+    cmds: ['go run ./cmd/mail-poc --mode delta --profile "$MAIL_PROFILE" --state "$MAIL_STATE"']
+  doctor:
+    desc: Проверка Go 1.26 и версии сборки линтера
+    cmds:
+      - go version
+      - go env GOVERSION
+      - grep -E '^go[[:space:]]+1\.26\.0[[:space:]]*$' go.mod
+      - docker run --rm {{.LINT_IMAGE}} golangci-lint version

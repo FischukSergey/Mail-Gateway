@@ -1,0 +1,16 @@
+From: Alice <alice@example.test>
+To: Bob <bob@example.test>
+Subject: Alternative
+Date: Sat, 19 Dec 2026 08:00:00 +0000
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="b1"
+
+--b1
+Content-Type: text/plain; charset=utf-8
+
+Plain preferred
+--b1
+Content-Type: text/html; charset=utf-8
+
+<html><body><p>HTML fallback</p></body></html>
+--b1--

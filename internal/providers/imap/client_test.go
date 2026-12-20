@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -79,6 +80,96 @@ func TestListRecentUIDsLimitsToLastTwenty(t *testing.T) {
 	}
 	if len(uids) != 20 || uids[0] != 6 || uids[19] != 25 {
 		t.Fatalf("uids = %v", uids)
+	}
+}
+
+func TestMG003UIDListingBounds(t *testing.T) {
+	t.Parallel()
+
+	for _, n := range []int{0, 3, 25} {
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
+			t.Parallel()
+			srv := startServer(t, n)
+			client := newTestClient(t, srv, imaptest.Password)
+			defer func() { _ = client.Close() }()
+			if _, _, err := client.OpenReadOnly(context.Background(), domain.FolderINBOX); err != nil {
+				t.Fatal(err)
+			}
+			recent, err := client.ListRecentUIDs(context.Background(), domain.BatchLimit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := n
+			if want > domain.BatchLimit {
+				want = domain.BatchLimit
+			}
+			if len(recent) != want {
+				t.Fatalf("recent = %v", recent)
+			}
+			after, err := client.ListUIDs(context.Background(), 0, domain.BatchLimit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(after) != want {
+				t.Fatalf("after = %v", after)
+			}
+		})
+	}
+}
+
+func TestMG003LargeMailboxKeepsTail(t *testing.T) {
+	if testing.Short() {
+		t.Skip("крупная синтетическая выборка")
+	}
+	srv := startServer(t, 100000)
+	client := newTestClient(t, srv, imaptest.Password)
+	defer func() { _ = client.Close() }()
+	if _, messages, err := client.OpenReadOnly(context.Background(), domain.FolderINBOX); err != nil {
+		t.Fatal(err)
+	} else if messages != 100000 {
+		t.Fatalf("messages = %d", messages)
+	}
+	recent, err := client.ListRecentUIDs(context.Background(), domain.BatchLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recent) != 20 || recent[0] != 99981 || recent[19] != 100000 {
+		t.Fatalf("recent = %v", recent)
+	}
+	next, err := client.ListUIDs(context.Background(), 99970, domain.BatchLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(next) != 20 || next[0] != 99971 || next[19] != 99990 {
+		t.Fatalf("next = %v", next)
+	}
+}
+
+func TestMG003SparseAndDeletedUIDs(t *testing.T) {
+	t.Parallel()
+
+	srv := startServer(t, 8)
+	if err := srv.DeleteUIDs([]uint32{2, 3, 5, 7}); err != nil {
+		t.Fatal(err)
+	}
+	client := newTestClient(t, srv, imaptest.Password)
+	defer func() { _ = client.Close() }()
+	if _, _, err := client.OpenReadOnly(context.Background(), domain.FolderINBOX); err != nil {
+		t.Fatal(err)
+	}
+	recent, err := client.ListRecentUIDs(context.Background(), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(recent, []uint32{4, 6, 8}) {
+		t.Fatalf("recent = %v", recent)
+	}
+	next, err := client.ListUIDs(context.Background(), 4, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(next, []uint32{6, 8}) {
+		t.Fatalf("next = %v", next)
 	}
 }
 

@@ -147,6 +147,231 @@ func TestA05DeltaStopsWithoutSkippingFailedUID(t *testing.T) {
 	}
 }
 
+func TestMG001DeltaRetryKeepsSharedLimit(t *testing.T) {
+	t.Parallel()
+
+	statePath := filepath.Join(t.TempDir(), "cursor.state")
+	if err := checkpoint.New(statePath).Save(context.Background(), domain.Checkpoint{
+		Version:     domain.CheckpointVersion,
+		Account:     "acct",
+		Folder:      domain.FolderINBOX,
+		UIDValidity: 7,
+		LastUID:     100,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	uids := make([]uint32, 0, 150)
+	bodies := make(map[uint32][]byte, 150)
+	for uid := uint32(1); uid <= 150; uid++ {
+		uids = append(uids, uid)
+		bodies[uid] = syntheticBody(int(uid))
+	}
+	src := &deltaMailbox{
+		validity:  7,
+		uids:      uids,
+		bodies:    bodies,
+		failOnce:  120,
+		failError: domain.E(domain.CodeNetwork, os.ErrClosed),
+	}
+	cfg := config.Config{Mode: domain.ModeDelta, StatePath: statePath, Profile: domain.Profile{Account: "acct"}}
+	var stdout, stderr bytes.Buffer
+	application := New(&stdout, &stderr, func(config.Config) (Source, error) {
+		src.closed = false
+		return src, nil
+	})
+	if err := application.Run(context.Background(), cfg); err != nil {
+		t.Fatalf("first run: %v stderr=%q stdout=%q", err, stderr.String(), stdout.String())
+	}
+	got := recordUIDs(t, stdout.String())
+	if len(got) != 20 {
+		t.Fatalf("first run records = %d uids=%v stderr=%q", len(got), got, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "records=20") {
+		t.Fatalf("stderr stats = %q", stderr.String())
+	}
+
+	wantLens := []int{20, 10, 0}
+	for _, want := range wantLens {
+		stdout.Reset()
+		stderr.Reset()
+		if err := application.Run(context.Background(), cfg); err != nil {
+			t.Fatalf("next run: %v stderr=%q", err, stderr.String())
+		}
+		if got := recordUIDs(t, stdout.String()); len(got) != want {
+			t.Fatalf("next run records = %d want %d", len(got), want)
+		}
+	}
+}
+
+func TestMG001DeltaRetryStopsAfterSecondFailure(t *testing.T) {
+	t.Parallel()
+
+	statePath := filepath.Join(t.TempDir(), "cursor.state")
+	if err := checkpoint.New(statePath).Save(context.Background(), domain.Checkpoint{
+		Version:     domain.CheckpointVersion,
+		Account:     "acct",
+		Folder:      domain.FolderINBOX,
+		UIDValidity: 7,
+		LastUID:     100,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	uids := make([]uint32, 0, 150)
+	bodies := make(map[uint32][]byte, 150)
+	for uid := uint32(1); uid <= 150; uid++ {
+		uids = append(uids, uid)
+		bodies[uid] = syntheticBody(int(uid))
+	}
+	src := &deltaMailbox{
+		validity:   7,
+		uids:       uids,
+		bodies:     bodies,
+		failAlways: 120,
+		failError:  domain.E(domain.CodeNetwork, os.ErrClosed),
+	}
+	cfg := config.Config{Mode: domain.ModeDelta, StatePath: statePath, Profile: domain.Profile{Account: "acct"}}
+	var stdout, stderr bytes.Buffer
+	closes := 0
+	application := New(&stdout, &stderr, func(config.Config) (Source, error) {
+		src.closed = false
+		return &closeCounter{deltaMailbox: src, closes: &closes}, nil
+	})
+	err := application.Run(context.Background(), cfg)
+	if domain.CodeOf(err) != domain.CodeNetwork {
+		t.Fatalf("code = %s err=%v stderr=%q", domain.CodeOf(err), err, stderr.String())
+	}
+	got := recordUIDs(t, stdout.String())
+	if len(got) != 19 {
+		t.Fatalf("records = %d uids=%v", len(got), got)
+	}
+	if !strings.Contains(stderr.String(), "records=19") {
+		t.Fatalf("stderr stats = %q", stderr.String())
+	}
+	if closes != 2 {
+		t.Fatalf("closes = %d", closes)
+	}
+}
+
+func TestMG005DeltaRechecksFlagsAfterRetry(t *testing.T) {
+	t.Parallel()
+
+	statePath := filepath.Join(t.TempDir(), "cursor.state")
+	if err := checkpoint.New(statePath).Save(context.Background(), domain.Checkpoint{
+		Version:     domain.CheckpointVersion,
+		Account:     "acct",
+		Folder:      domain.FolderINBOX,
+		UIDValidity: 7,
+		LastUID:     100,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	uids := make([]uint32, 0, 120)
+	bodies := make(map[uint32][]byte, 120)
+	for uid := uint32(1); uid <= 120; uid++ {
+		uids = append(uids, uid)
+		bodies[uid] = syntheticBody(int(uid))
+	}
+	src := &deltaMailbox{
+		validity:       7,
+		uids:           uids,
+		bodies:         bodies,
+		failFlagsAfter: 1,
+		failError:      domain.E(domain.CodeNetwork, os.ErrClosed),
+	}
+	cfg := config.Config{Mode: domain.ModeDelta, StatePath: statePath, Profile: domain.Profile{Account: "acct"}}
+	var stdout, stderr bytes.Buffer
+	application := New(&stdout, &stderr, func(config.Config) (Source, error) {
+		src.closed = false
+		return src, nil
+	})
+	if err := application.Run(context.Background(), cfg); err != nil {
+		t.Fatalf("Run: %v stderr=%q stdout=%q", err, stderr.String(), stdout.String())
+	}
+	got := recordUIDs(t, stdout.String())
+	if len(got) != 20 {
+		t.Fatalf("records = %d uids=%v", len(got), got)
+	}
+	if !strings.Contains(stderr.String(), "records=20") {
+		t.Fatalf("stderr stats = %q", stderr.String())
+	}
+}
+
+func TestMG005DeltaFlagRecheckFailures(t *testing.T) {
+	t.Parallel()
+
+	t.Run("second disconnect", func(t *testing.T) {
+		t.Parallel()
+		statePath, cfg, src := preparedDeltaMailbox(t, 120)
+		src.failFlagsAfter = 1
+		src.failFlagsAlways = true
+		src.failError = domain.E(domain.CodeNetwork, os.ErrClosed)
+		var stdout, stderr bytes.Buffer
+		closes := 0
+		application := New(&stdout, &stderr, func(config.Config) (Source, error) {
+			src.closed = false
+			return &closeCounter{deltaMailbox: src, closes: &closes}, nil
+		})
+		err := application.Run(context.Background(), cfg)
+		if domain.CodeOf(err) != domain.CodeNetwork {
+			t.Fatalf("code = %s err=%v stderr=%q", domain.CodeOf(err), err, stderr.String())
+		}
+		if got := recordUIDs(t, stdout.String()); len(got) != 20 {
+			t.Fatalf("records = %d", len(got))
+		}
+		if !strings.Contains(stderr.String(), "records=20") {
+			t.Fatalf("stderr = %q", stderr.String())
+		}
+		if closes != 2 {
+			t.Fatalf("closes = %d", closes)
+		}
+		saved, found, loadErr := checkpoint.New(statePath).Load(context.Background())
+		if loadErr != nil || !found || saved.LastUID != 120 {
+			t.Fatalf("cursor rolled back: %+v found=%v err=%v", saved, found, loadErr)
+		}
+	})
+
+	t.Run("missing uid", func(t *testing.T) {
+		t.Parallel()
+		_, cfg, src := preparedDeltaMailbox(t, 120)
+		src.failFlagsAfter = 1
+		src.failError = domain.E(domain.CodeNetwork, os.ErrClosed)
+		src.omitFlags = map[uint32]bool{110: true}
+		var stdout, stderr bytes.Buffer
+		application := New(&stdout, &stderr, func(config.Config) (Source, error) {
+			src.closed = false
+			return src, nil
+		})
+		err := application.Run(context.Background(), cfg)
+		if domain.CodeOf(err) != domain.CodeMalformed {
+			t.Fatalf("code = %s err=%v stderr=%q", domain.CodeOf(err), err, stderr.String())
+		}
+	})
+}
+
+func preparedDeltaMailbox(t *testing.T, last uint32) (string, config.Config, *deltaMailbox) {
+	t.Helper()
+	statePath := filepath.Join(t.TempDir(), "cursor.state")
+	if err := checkpoint.New(statePath).Save(context.Background(), domain.Checkpoint{
+		Version:     domain.CheckpointVersion,
+		Account:     "acct",
+		Folder:      domain.FolderINBOX,
+		UIDValidity: 7,
+		LastUID:     100,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	uids := make([]uint32, 0, last)
+	bodies := make(map[uint32][]byte, last)
+	for uid := uint32(1); uid <= last; uid++ {
+		uids = append(uids, uid)
+		bodies[uid] = syntheticBody(int(uid))
+	}
+	src := &deltaMailbox{validity: 7, uids: uids, bodies: bodies}
+	cfg := config.Config{Mode: domain.ModeDelta, StatePath: statePath, Profile: domain.Profile{Account: "acct"}}
+	return statePath, cfg, src
+}
+
 func TestA06RetryCancelAndStateWrite(t *testing.T) {
 	t.Parallel()
 
@@ -196,8 +421,8 @@ func TestA06RetryCancelAndStateWrite(t *testing.T) {
 		if domain.CodeOf(err) != domain.CodeCancelled {
 			t.Fatalf("code = %s err=%v", domain.CodeOf(err), err)
 		}
-		if !src.closed {
-			t.Fatal("source must be closed")
+		if src.closed {
+			t.Fatal("cancelled lock must not open the source")
 		}
 	})
 
@@ -211,6 +436,9 @@ func TestA06RetryCancelAndStateWrite(t *testing.T) {
 			bodies:   map[uint32][]byte{1: syntheticBody(1)},
 		}
 		cfg := config.Config{Mode: domain.ModeDelta, StatePath: statePath, Profile: domain.Profile{Account: "acct"}}
+		if err := os.WriteFile(statePath+".lock", nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.Chmod(dir, 0o500); err != nil {
 			t.Fatal(err)
 		}
@@ -304,13 +532,19 @@ func syntheticBody(int) []byte {
 }
 
 type deltaMailbox struct {
-	validity  uint32
-	uids      []uint32
-	bodies    map[uint32][]byte
-	failUID   uint32
-	failOnce  uint32
-	failError error
-	closed    bool
+	validity        uint32
+	uids            []uint32
+	bodies          map[uint32][]byte
+	flags           map[uint32][]string
+	failUID         uint32
+	failOnce        uint32
+	failAlways      uint32
+	failFlagsAfter  int
+	failFlagsAlways bool
+	flagFetches     int
+	omitFlags       map[uint32]bool
+	failError       error
+	closed          bool
 }
 
 func (d *deltaMailbox) Probe(context.Context) (domain.ProbeResult, error) {
@@ -349,6 +583,9 @@ func (d *deltaMailbox) Fetch(_ context.Context, uid uint32) (domain.RawMessage, 
 	if uid == d.failUID {
 		return domain.RawMessage{}, domain.E(domain.CodeMalformed, os.ErrInvalid)
 	}
+	if uid == d.failAlways {
+		return domain.RawMessage{}, d.failError
+	}
 	if uid == d.failOnce {
 		d.failOnce = 0
 		return domain.RawMessage{}, d.failError
@@ -357,8 +594,23 @@ func (d *deltaMailbox) Fetch(_ context.Context, uid uint32) (domain.RawMessage, 
 }
 
 func (d *deltaMailbox) FetchFlags(_ context.Context, uids []uint32) (map[uint32][]string, error) {
+	d.flagFetches++
+	if d.failFlagsAlways && d.flagFetches > 1 {
+		return nil, d.failError
+	}
+	if d.failFlagsAfter > 0 && d.flagFetches > d.failFlagsAfter {
+		d.failFlagsAfter = 0
+		return nil, d.failError
+	}
 	out := make(map[uint32][]string, len(uids))
 	for _, uid := range uids {
+		if d.omitFlags[uid] && d.flagFetches > 2 {
+			continue
+		}
+		if d.flags != nil {
+			out[uid] = slices.Clone(d.flags[uid])
+			continue
+		}
 		out[uid] = nil
 	}
 	return out, nil

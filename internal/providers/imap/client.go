@@ -26,6 +26,7 @@ type Client struct {
 	mu          sync.Mutex
 	client      *imapclient.Client
 	uidValidity uint32
+	uidNext     uint32
 }
 
 // New собирает адаптер с проверкой имени и цепочки сертификата.
@@ -114,18 +115,103 @@ func (c *Client) OpenReadOnly(ctx context.Context, folder string) (uint32, uint3
 
 	c.mu.Lock()
 	c.uidValidity = data.UIDValidity
+	c.uidNext = uint32(data.UIDNext)
 	c.mu.Unlock()
 	return data.UIDValidity, data.NumMessages, nil
 }
 
 // ListRecentUIDs возвращает последние limit существующих UID по возрастанию.
 func (c *Client) ListRecentUIDs(ctx context.Context, limit int) ([]uint32, error) {
+	if limit <= 0 {
+		return []uint32{}, nil
+	}
+	uidNext := c.currentUIDNext()
+	if uidNext <= 1 {
+		return c.listRecentFallback(ctx, limit)
+	}
+
+	collected := make([]uint32, 0, limit)
+	end := uidNext - 1
+	window := uint32(max(limit*2, 32))
+	for end >= 1 && len(collected) < limit {
+		start := uint32(1)
+		if end >= window {
+			start = end - window + 1
+		}
+		found, err := c.searchUIDRange(ctx, start, end)
+		if err != nil {
+			return nil, err
+		}
+		collected = append(found, collected...)
+		if start == 1 {
+			break
+		}
+		end = start - 1
+		window *= 2
+	}
+	slices.Sort(collected)
+	if len(collected) > limit {
+		collected = slices.Clone(collected[len(collected)-limit:])
+	}
+	return collected, nil
+}
+
+// ListUIDs возвращает до limit UID строго больше after.
+// Диапазон n:* на IMAP может вернуть last_uid, поэтому UID ≤ after отбрасываются.
+func (c *Client) ListUIDs(ctx context.Context, after uint32, limit int) ([]uint32, error) {
+	if after == ^uint32(0) || limit <= 0 {
+		return []uint32{}, nil
+	}
+	uidNext := c.currentUIDNext()
+	if uidNext == 0 {
+		return c.listAfterFallback(ctx, after, limit)
+	}
+
+	collected := make([]uint32, 0, limit)
+	start := after + 1
+	window := uint32(max(limit*2, 32))
+	for start < uidNext && len(collected) < limit {
+		stop := uidNext - 1
+		if window < ^uint32(0)-start+1 && start+window-1 < stop {
+			stop = start + window - 1
+		}
+		found, err := c.searchUIDRange(ctx, start, stop)
+		if err != nil {
+			return nil, err
+		}
+		for _, uid := range found {
+			if uid > after {
+				collected = append(collected, uid)
+			}
+		}
+		if stop == ^uint32(0) {
+			break
+		}
+		start = stop + 1
+		window *= 2
+	}
+	if len(collected) > limit {
+		collected = collected[:limit]
+	}
+	return collected, nil
+}
+
+func (c *Client) currentUIDNext() uint32 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.uidNext
+}
+
+func (c *Client) searchUIDRange(ctx context.Context, start, stop uint32) ([]uint32, error) {
+	var set goimap.UIDSet
+	set.AddRange(goimap.UID(start), goimap.UID(stop))
+	return c.searchUIDs(ctx, []goimap.UIDSet{set})
+}
+
+func (c *Client) listRecentFallback(ctx context.Context, limit int) ([]uint32, error) {
 	uids, err := c.searchUIDs(ctx, nil)
 	if err != nil {
 		return nil, err
-	}
-	if limit <= 0 {
-		return []uint32{}, nil
 	}
 	if len(uids) > limit {
 		uids = slices.Clone(uids[len(uids)-limit:])
@@ -133,27 +219,21 @@ func (c *Client) ListRecentUIDs(ctx context.Context, limit int) ([]uint32, error
 	return uids, nil
 }
 
-// ListUIDs возвращает до limit UID строго больше after.
-// Диапазон n:* на IMAP может вернуть last_uid, поэтому UID ≤ after отбрасываются.
-func (c *Client) ListUIDs(ctx context.Context, after uint32, limit int) ([]uint32, error) {
+func (c *Client) listAfterFallback(ctx context.Context, after uint32, limit int) ([]uint32, error) {
 	var set goimap.UIDSet
-	start := goimap.UID(after + 1)
-	if after == ^uint32(0) {
-		return []uint32{}, nil
-	}
-	set.AddRange(start, 0)
+	set.AddRange(goimap.UID(after+1), 0)
 	uids, err := c.searchUIDs(ctx, []goimap.UIDSet{set})
 	if err != nil {
 		return nil, err
 	}
-	filtered := make([]uint32, 0, len(uids))
+	filtered := make([]uint32, 0, min(len(uids), limit))
 	for _, uid := range uids {
 		if uid > after {
 			filtered = append(filtered, uid)
 		}
-	}
-	if limit > 0 && len(filtered) > limit {
-		filtered = filtered[:limit]
+		if len(filtered) == limit {
+			break
+		}
 	}
 	return filtered, nil
 }
@@ -230,6 +310,7 @@ func (c *Client) Close() error {
 	client := c.client
 	c.client = nil
 	c.uidValidity = 0
+	c.uidNext = 0
 	c.mu.Unlock()
 	if client == nil {
 		return nil

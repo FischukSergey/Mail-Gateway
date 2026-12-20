@@ -85,7 +85,12 @@ func Sample(ctx context.Context, src Source, account string, stdout io.Writer) (
 	if err != nil {
 		return result, err
 	}
-	result.FlagMismatches = countFlagMismatches(before, after, uids)
+	mismatches, incomplete := compareFlagSnapshots(before, after, uids)
+	result.FlagMismatches = mismatches
+	if incomplete {
+		result.Partial = true
+		return result, domain.E(domain.CodeMalformed, fmt.Errorf("incomplete flag snapshot"))
+	}
 	if result.FlagMismatches > 0 {
 		result.Partial = true
 	}
@@ -95,103 +100,147 @@ func Sample(ctx context.Context, src Source, account string, stdout io.Writer) (
 	return result, nil
 }
 
+// DeltaProgress хранит UID и исходные FLAGS текущего запуска, включая частичную попытку.
+type DeltaProgress struct {
+	UIDValidity uint32
+	UIDs        []uint32
+	Before      map[uint32][]string
+}
+
+// DeltaRequest задаёт остаток лимита запуска и прогресс предыдущей попытки.
+type DeltaRequest struct {
+	Limit    int
+	Progress DeltaProgress
+}
+
 // Delta читает новые UID и фиксирует курсор только после успешной выдачи записи.
 // Ошибка на UID останавливает запуск и не перескакивает курсор через сбой.
-func Delta(ctx context.Context, src Source, state State, account string, stdout io.Writer) (DeltaResult, error) {
+func Delta(ctx context.Context, src Source, state State, account string, stdout io.Writer, req DeltaRequest) (DeltaResult, DeltaProgress, error) {
 	var result DeltaResult
+	progress := cloneProgress(req.Progress)
 	if src == nil || state == nil {
-		return result, domain.E(domain.CodeSettings, fmt.Errorf("source and state are required"))
+		return result, progress, domain.E(domain.CodeSettings, fmt.Errorf("source and state are required"))
 	}
 
 	saved, found, err := state.Load(ctx)
 	if err != nil {
-		return result, err
+		return result, progress, err
 	}
 	if found && saved.Account != account {
-		return result, domain.E(domain.CodeSettings, fmt.Errorf("checkpoint belongs to another account"))
+		return result, progress, domain.E(domain.CodeSettings, fmt.Errorf("checkpoint belongs to another account"))
 	}
 	if found && saved.Folder != domain.FolderINBOX {
-		return result, domain.E(domain.CodeSettings, fmt.Errorf("checkpoint belongs to another folder"))
+		return result, progress, domain.E(domain.CodeSettings, fmt.Errorf("checkpoint belongs to another folder"))
 	}
 
 	uidValidity, _, err := src.OpenReadOnly(ctx, domain.FolderINBOX)
 	if err != nil {
-		return result, err
+		return result, progress, err
 	}
 	if found && saved.UIDValidity != uidValidity {
 		// Старый файл сохраняем: владелец продолжает с новым --state.
-		return result, domain.E(domain.CodeEpochChanged, fmt.Errorf("uidvalidity changed"))
+		return result, progress, domain.E(domain.CodeEpochChanged, fmt.Errorf("uidvalidity changed"))
+	}
+	if progress.UIDValidity != 0 && progress.UIDValidity != uidValidity {
+		return result, progress, domain.E(domain.CodeEpochChanged, fmt.Errorf("uidvalidity changed"))
+	}
+	progress.UIDValidity = uidValidity
+
+	limit := req.Limit
+	if limit < 0 {
+		limit = 0
 	}
 
 	var uids []uint32
-	if found {
-		uids, err = src.ListUIDs(ctx, saved.LastUID, domain.BatchLimit)
-	} else {
-		uids, err = src.ListRecentUIDs(ctx, domain.BatchLimit)
-	}
-	if err != nil {
-		return result, err
-	}
-	if found {
-		uids = dropCommitted(uids, saved.LastUID)
+	if limit > 0 {
+		if found {
+			uids, err = src.ListUIDs(ctx, saved.LastUID, limit)
+		} else {
+			uids, err = src.ListRecentUIDs(ctx, limit)
+		}
+		if err != nil {
+			return result, progress, err
+		}
+		if found {
+			uids = dropCommitted(uids, saved.LastUID)
+		}
+		if len(uids) > limit {
+			uids = uids[:limit]
+		}
 	}
 
-	before, err := src.FetchFlags(ctx, uids)
-	if err != nil {
-		return result, err
+	if len(uids) > 0 {
+		before, err := src.FetchFlags(ctx, uids)
+		if err != nil {
+			return result, progress, err
+		}
+		if progress.Before == nil {
+			progress.Before = make(map[uint32][]string, len(uids))
+		}
+		for _, uid := range uids {
+			flags, ok := before[uid]
+			if !ok {
+				return result, progress, domain.E(domain.CodeMalformed, fmt.Errorf("incomplete flag snapshot"))
+			}
+			progress.Before[uid] = slices.Clone(flags)
+		}
+
+		enc := json.NewEncoder(stdout)
+		for _, uid := range uids {
+			if err := ctx.Err(); err != nil {
+				return result, progress, err
+			}
+			record, recErr := readRecord(ctx, src, account, uidValidity, uid)
+			if recErr != nil {
+				return result, progress, recErr
+			}
+			if err := enc.Encode(record); err != nil {
+				return result, progress, domain.E(domain.CodeStateIO, err)
+			}
+			result.Records++
+			progress.UIDs = append(progress.UIDs, uid)
+			// Курсор двигается только после успешной выдачи: повтор сохранит тот же ключ.
+			if err := state.Save(ctx, domain.Checkpoint{
+				Version:     domain.CheckpointVersion,
+				Account:     account,
+				Folder:      domain.FolderINBOX,
+				UIDValidity: uidValidity,
+				LastUID:     uid,
+			}); err != nil {
+				return result, progress, err
+			}
+		}
+		found = true
 	}
 
-	enc := json.NewEncoder(stdout)
-	lastUID := uint32(0)
-	if found {
-		lastUID = saved.LastUID
-	}
-	for _, uid := range uids {
-		if err := ctx.Err(); err != nil {
-			return result, err
-		}
-		record, recErr := readRecord(ctx, src, account, uidValidity, uid)
-		if recErr != nil {
-			return result, recErr
-		}
-		if err := enc.Encode(record); err != nil {
-			return result, domain.E(domain.CodeStateIO, err)
-		}
-		result.Records++
-		// Курсор двигается только после успешной выдачи: повтор сохранит тот же ключ.
+	if !found && result.Records == 0 && len(progress.UIDs) == 0 {
 		if err := state.Save(ctx, domain.Checkpoint{
 			Version:     domain.CheckpointVersion,
 			Account:     account,
 			Folder:      domain.FolderINBOX,
 			UIDValidity: uidValidity,
-			LastUID:     uid,
+			LastUID:     0,
 		}); err != nil {
-			return result, err
-		}
-		lastUID = uid
-	}
-
-	if !found && result.Records == 0 {
-		if err := state.Save(ctx, domain.Checkpoint{
-			Version:     domain.CheckpointVersion,
-			Account:     account,
-			Folder:      domain.FolderINBOX,
-			UIDValidity: uidValidity,
-			LastUID:     lastUID,
-		}); err != nil {
-			return result, err
+			return result, progress, err
 		}
 	}
 
-	after, err := src.FetchFlags(ctx, uids)
+	if len(progress.UIDs) == 0 {
+		return result, progress, nil
+	}
+	after, err := src.FetchFlags(ctx, progress.UIDs)
 	if err != nil {
-		return result, err
+		return result, progress, err
 	}
-	result.FlagMismatches = countFlagMismatches(before, after, uids)
+	mismatches, incomplete := compareFlagSnapshots(progress.Before, after, progress.UIDs)
+	result.FlagMismatches = mismatches
+	if incomplete {
+		return result, progress, domain.E(domain.CodeMalformed, fmt.Errorf("incomplete flag snapshot"))
+	}
 	if result.FlagMismatches > 0 {
-		return result, domain.E(domain.CodeMalformed, fmt.Errorf("flags changed"))
+		return result, progress, domain.E(domain.CodeMalformed, fmt.Errorf("flags changed"))
 	}
-	return result, nil
+	return result, progress, nil
 }
 
 func dropCommitted(uids []uint32, lastUID uint32) []uint32 {
@@ -255,12 +304,43 @@ func statusOf(err error) string {
 	return domain.StatusMalformed
 }
 
-func countFlagMismatches(before, after map[uint32][]string, uids []uint32) int {
+func compareFlagSnapshots(before, after map[uint32][]string, uids []uint32) (int, bool) {
 	mismatches := 0
+	incomplete := false
 	for _, uid := range uids {
-		if !slices.Equal(before[uid], after[uid]) {
+		beforeFlags, beforeOK := before[uid]
+		afterFlags, afterOK := after[uid]
+		if !beforeOK || !afterOK {
+			incomplete = true
+			continue
+		}
+		if !sameFlagSet(beforeFlags, afterFlags) {
 			mismatches++
 		}
 	}
-	return mismatches
+	return mismatches, incomplete
+}
+
+func sameFlagSet(left, right []string) bool {
+	a := slices.Clone(left)
+	b := slices.Clone(right)
+	slices.Sort(a)
+	slices.Sort(b)
+	a = slices.Compact(a)
+	b = slices.Compact(b)
+	return slices.Equal(a, b)
+}
+
+func cloneProgress(progress DeltaProgress) DeltaProgress {
+	out := DeltaProgress{
+		UIDValidity: progress.UIDValidity,
+		UIDs:        slices.Clone(progress.UIDs),
+	}
+	if progress.Before != nil {
+		out.Before = make(map[uint32][]string, len(progress.Before))
+		for uid, flags := range progress.Before {
+			out.Before[uid] = slices.Clone(flags)
+		}
+	}
+	return out
 }

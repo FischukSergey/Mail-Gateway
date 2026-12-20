@@ -2,6 +2,7 @@ version: '3'
 vars:
   LINT_IMAGE: golangci/golangci-lint:v2.12.2
   GOFUMPT: mvdan.cc/gofumpt@v0.11.0
+  GOVULNCHECK: golang.org/x/vuln/cmd/govulncheck@v1.11.0
 tasks:
   default:
     desc: Подготовка и проверка с изменением файлов
@@ -69,6 +70,22 @@ tasks:
       - task: vet
       - task: test
       - task: build
+  vuln:
+    desc: Проверка известных уязвимостей без изменения зависимостей
+    cmds:
+      - |
+        set +e
+        out="$(go run {{.GOVULNCHECK}} ./... 2>&1)"
+        code=$?
+        printf '%s\n' "$out"
+        if printf '%s\n' "$out" | grep -q 'No vulnerabilities found'; then
+          exit 0
+        fi
+        if printf '%s\n' "$out" | grep -q 'Your code is affected by'; then
+          exit 3
+        fi
+        echo "BLOCKED: govulncheck failed before a result, possibly the vulnerability database"
+        exit 2
   probe:
     desc: Только владелец, проверка профиля
     cmds: ['go run ./cmd/mail-poc --mode probe --profile "$MAIL_PROFILE"']

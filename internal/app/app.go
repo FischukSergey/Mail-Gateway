@@ -44,20 +44,49 @@ func New(stdout, stderr io.Writer, build Factory) *App {
 func (a *App) Run(ctx context.Context, cfg config.Config) error {
 	started := a.now()
 	stdout := &countWriter{w: a.stdout}
-	extra, err := a.runOnce(ctx, cfg, stdout)
-	if shouldRetry(cfg.Mode, stdout.n, err) {
-		if cfg.Mode != domain.ModeDelta {
+	var extra string
+	var err error
+	if cfg.Mode == domain.ModeDelta {
+		extra, err = a.runDeltaLocked(ctx, cfg, stdout)
+	} else {
+		extra, err = a.runOnce(ctx, cfg, stdout, sync.DeltaRequest{})
+		if shouldRetry(cfg.Mode, stdout.n, err) {
 			stdout.n = 0
+			retryExtra, retryErr := a.runOnce(ctx, cfg, stdout, sync.DeltaRequest{})
+			extra = mergeExtra(extra, retryExtra)
+			err = retryErr
 		}
-		retryExtra, retryErr := a.runOnce(ctx, cfg, stdout)
-		extra = mergeExtra(extra, retryExtra)
-		err = retryErr
 	}
 	a.writeStage(cfg.Mode, started, extra, err)
 	return err
 }
 
-func (a *App) runOnce(ctx context.Context, cfg config.Config, stdout io.Writer) (extra string, err error) {
+func (a *App) runDeltaLocked(ctx context.Context, cfg config.Config, stdout *countWriter) (string, error) {
+	release, err := checkpoint.Acquire(ctx, cfg.StatePath)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = release() }()
+
+	req := sync.DeltaRequest{Limit: domain.BatchLimit}
+	result, progress, err := a.runDeltaOnce(ctx, cfg, stdout, req)
+	totalRecords := result.Records
+	totalMismatch := result.FlagMismatches
+	if shouldRetry(domain.ModeDelta, stdout.n, err) {
+		remain := max(domain.BatchLimit-len(progress.UIDs), 0)
+		retry, _, retryErr := a.runDeltaOnce(ctx, cfg, stdout, sync.DeltaRequest{
+			Limit:    remain,
+			Progress: progress,
+		})
+		totalRecords += retry.Records
+		totalMismatch = retry.FlagMismatches
+		err = retryErr
+	}
+	extra := fmt.Sprintf("records=%d flag_mismatches=%d", totalRecords, totalMismatch)
+	return extra, err
+}
+
+func (a *App) runOnce(ctx context.Context, cfg config.Config, stdout io.Writer, req sync.DeltaRequest) (extra string, err error) {
 	if a.build == nil {
 		return "", domain.E(domain.CodeSettings, fmt.Errorf("source factory is required"))
 	}
@@ -78,7 +107,8 @@ func (a *App) runOnce(ctx context.Context, cfg config.Config, stdout io.Writer) 
 	case domain.ModeSample:
 		return a.runSample(ctx, cfg, src, stdout)
 	case domain.ModeDelta:
-		return a.runDelta(ctx, cfg, src, stdout)
+		result, _, err := sync.Delta(ctx, src, checkpoint.New(cfg.StatePath), cfg.Profile.Account, stdout, req)
+		return fmt.Sprintf("records=%d flag_mismatches=%d", result.Records, result.FlagMismatches), err
 	default:
 		return "", domain.E(domain.CodeSettings, fmt.Errorf("unsupported mode"))
 	}
@@ -107,10 +137,20 @@ func (a *App) runSample(ctx context.Context, cfg config.Config, src Source, stdo
 	return extra, err
 }
 
-func (a *App) runDelta(ctx context.Context, cfg config.Config, src Source, stdout io.Writer) (string, error) {
-	result, err := sync.Delta(ctx, src, checkpoint.New(cfg.StatePath), cfg.Profile.Account, stdout)
-	extra := fmt.Sprintf("records=%d flag_mismatches=%d", result.Records, result.FlagMismatches)
-	return extra, err
+func (a *App) runDeltaOnce(ctx context.Context, cfg config.Config, stdout io.Writer, req sync.DeltaRequest) (result sync.DeltaResult, progress sync.DeltaProgress, err error) {
+	if a.build == nil {
+		return result, req.Progress, domain.E(domain.CodeSettings, fmt.Errorf("source factory is required"))
+	}
+	src, err := a.build(cfg)
+	if err != nil {
+		return result, req.Progress, err
+	}
+	defer func() {
+		if closeErr := src.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	return sync.Delta(ctx, src, checkpoint.New(cfg.StatePath), cfg.Profile.Account, stdout, req)
 }
 
 func shouldRetry(mode string, written int, err error) bool {

@@ -97,6 +97,65 @@ func TestSampleWritesAnonymizedJSONL(t *testing.T) {
 	}
 }
 
+func TestMG004FlagSnapshotsDetectMissingAndSeen(t *testing.T) {
+	t.Parallel()
+
+	uids := []uint32{1, 2}
+	cases := []struct {
+		name       string
+		before     map[uint32][]string
+		after      map[uint32][]string
+		wantMiss   int
+		incomplete bool
+	}{
+		{
+			name:       "missing before",
+			before:     map[uint32][]string{2: {}},
+			after:      map[uint32][]string{1: {}, 2: {}},
+			incomplete: true,
+		},
+		{
+			name:       "missing after",
+			before:     map[uint32][]string{1: {}, 2: {}},
+			after:      map[uint32][]string{1: {}},
+			incomplete: true,
+		},
+		{
+			name:       "missing both",
+			before:     map[uint32][]string{2: {}},
+			after:      map[uint32][]string{2: {}},
+			incomplete: true,
+		},
+		{
+			name:     "both empty",
+			before:   map[uint32][]string{1: {}, 2: nil},
+			after:    map[uint32][]string{1: nil, 2: {}},
+			wantMiss: 0,
+		},
+		{
+			name:     "seen changed",
+			before:   map[uint32][]string{1: {}, 2: {}},
+			after:    map[uint32][]string{1: {"\\Seen"}, 2: {}},
+			wantMiss: 1,
+		},
+		{
+			name:     "order ignored",
+			before:   map[uint32][]string{1: {"\\Seen", "\\Flagged"}, 2: {}},
+			after:    map[uint32][]string{1: {"\\Flagged", "\\Seen"}, 2: {}},
+			wantMiss: 0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, incomplete := compareFlagSnapshots(tc.before, tc.after, uids)
+			if incomplete != tc.incomplete || got != tc.wantMiss {
+				t.Fatalf("mismatches=%d incomplete=%v", got, incomplete)
+			}
+		})
+	}
+}
+
 func TestSampleContinuesAfterBrokenUID(t *testing.T) {
 	t.Parallel()
 
